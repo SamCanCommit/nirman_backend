@@ -138,9 +138,11 @@ async def nirman_chat_completions(req: Request):
     body = await req.json()
     messages = body.get("messages", [])
     model = body.get("model", "openai/gpt-oss-120b")
+    requested_max_tokens = min(int(body.get("max_tokens", 8000)), 16000)
 
     _MODEL_CHAIN = [
         "openai/gpt-oss-120b",
+        "groq/compound",
         "openai/gpt-oss-20b",
     ]
 
@@ -163,7 +165,7 @@ async def nirman_chat_completions(req: Request):
                 model=try_model,
                 messages=messages,
                 temperature=0.3,
-                max_tokens=2048,
+                max_tokens=requested_max_tokens,
             )
             content = completion.choices[0].message.content
             return {

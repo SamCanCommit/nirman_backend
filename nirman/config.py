@@ -16,6 +16,15 @@ else:
     load_dotenv()
 
 
+def _clean(val: str | None) -> str:
+    if not val:
+        return ""
+    val = val.strip()
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        val = val[1:-1].strip()
+    return val
+
+
 class NirmanSettings(BaseSettings):
     """Configuration settings for Nirman Mobile Cloud Backend.
     
@@ -25,15 +34,29 @@ class NirmanSettings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=str(_ENV_FILE) if _ENV_FILE.exists() else None,
-        extra="ignore"
+        extra="ignore",
+        case_sensitive=False,
     )
 
-    supabase_url: str = os.getenv("SUPABASE_URL", "")
-    supabase_service_role_key: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    groq_api_key: str = ""
+    groq_vision_model: str = "qwen/qwen3.6-27b"
+    port: int = 8000
 
-    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
-    groq_vision_model: str = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.6-27b")
-    port: int = int(os.getenv("PORT", "8000"))
+    def model_post_init(self, __context):
+        # Fallback to direct os.environ if Pydantic didn't populate them
+        if not self.supabase_url:
+            self.supabase_url = os.getenv("SUPABASE_URL", "")
+        if not self.supabase_service_role_key:
+            self.supabase_service_role_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+        if not self.groq_api_key:
+            self.groq_api_key = os.getenv("GROQ_API_KEY", "")
+
+        self.supabase_url = _clean(self.supabase_url)
+        self.supabase_service_role_key = _clean(self.supabase_service_role_key)
+        self.groq_api_key = _clean(self.groq_api_key)
+        self.groq_vision_model = _clean(self.groq_vision_model) or "qwen/qwen3.6-27b"
 
 
 @lru_cache

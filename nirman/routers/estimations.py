@@ -5,6 +5,7 @@ from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from nirman.services.document_reader_service import analyze_document_with_gpt_oss
 from nirman.services.pdf_service import build_takeoff_report_pdf
 from nirman.services.vision_service import extract_takeoff_quantities
 from nirman.supabase_client import get_supabase
@@ -128,6 +129,115 @@ async def parse_plan(file: UploadFile = File(...)):
         "takeoff_items": takeoff_items,
         "grand_total": round(grand_total, 2),
         "status": "ESTIMATION_CONCLUDED",
+    }
+
+
+@router.post("/analyze-document")
+async def analyze_document(file: UploadFile = File(...)):
+    """LangChain + GPT-OSS-120B Document Reader.
+
+    Extracts text from PDF/CSV/XLSX/TXT using LangChain document loaders
+    (PyPDFLoader, CSVLoader, TextLoader) then sends the extracted text to
+    openai/gpt-oss-120b for construction-domain analysis and BOQ extraction.
+
+    Returns:
+        markdown_summary: AI-generated document analysis (display in flutter_markdown)
+        takeoff_items:    list of {category, description, quantity, unit_of_measurement}
+        loader_used:      which LangChain loader was used
+        file_type:        detected file type
+        model:            always 'openai/gpt-oss-120b'
+    """
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
+
+    filename = file.filename or "document"
+    log.info("DocumentReader: analyzing '%s' (%d bytes)", filename, len(file_bytes))
+
+    try:
+        result = await analyze_document_with_gpt_oss(
+            file_bytes=file_bytes,
+            filename=filename,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    except Exception as exc:
+        log.error("DocumentReader failed for '%s': %s", filename, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Document analysis failed: {exc}",
+        )
+
+    # Enrich with live Supabase prices (same as /parse-plan)
+    supabase = get_supabase()
+    materials = supabase.table("nirman_materials_priced").select("*").execute().data or []
+
+    takeoff_items_enriched: list[dict[str, Any]] = []
+    grand_total = 0.0
+
+    for item in result["takeoff_items"]:
+        category = str(item.get("category") or "")
+        description = str(item.get("description") or category)
+        raw_qty = item.get("quantity") or item.get("quantity_value")
+        unit = str(item.get("unit_of_measurement") or item.get("unit") or "Units")
+
+        try:
+            quantity = float(raw_qty)
+        except (TypeError, ValueError):
+            continue
+        if quantity <= 0:
+            continue
+
+        match = _match_material(category, description, materials)
+
+        if match is None:
+            takeoff_items_enriched.append({
+                "description": description,
+                "category": category,
+                "quantity": quantity,
+                "unit_of_measurement": unit,
+                "base_rate": None,
+                "tax_pct": None,
+                "effective_rate": 0,
+                "subtotal": 0.0,
+                "matched_in_database": False,
+                "needs_price_input": True,
+                "matched_material_id": None,
+                "matched_material_name": None,
+            })
+        else:
+            base_rate = float(match["base_unit_cost"])
+            tax_pct = float(match["tax_percentage"])
+            effective_rate = base_rate * (1 + tax_pct / 100.0)
+            subtotal = round(quantity * effective_rate, 2)
+            grand_total += subtotal
+
+            takeoff_items_enriched.append({
+                "description": match["name"],
+                "category": category,
+                "quantity": quantity,
+                "unit_of_measurement": match["unit_of_measurement"],
+                "base_rate": base_rate,
+                "tax_pct": tax_pct,
+                "effective_rate": effective_rate,
+                "subtotal": subtotal,
+                "matched_in_database": True,
+                "needs_price_input": False,
+                "matched_material_id": match["id"],
+                "matched_material_name": match["name"],
+            })
+
+    return {
+        "status": "success",
+        "source": "gpt_oss_120b_document_reader",
+        "document_name": filename,
+        "markdown_summary": result["markdown_summary"],
+        "loader_used": result["loader_used"],
+        "file_type": result["file_type"],
+        "model": result["model"],
+        "takeoff_items": takeoff_items_enriched,
+        "grand_total": round(grand_total, 2),
+        "has_missing_prices": any(i["needs_price_input"] for i in takeoff_items_enriched),
     }
 
 

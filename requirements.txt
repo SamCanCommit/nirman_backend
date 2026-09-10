@@ -12,3 +12,8 @@ Pillow>=10.3.0
 reportlab>=4.2.0
 PyMuPDF>=1.23.0
 pypdf>=4.0.0
+# LangChain document loaders (PDF, CSV, Text) for DocumentReaderService
+langchain-community>=0.2.0
+langchain-core>=0.2.0
+# Excel support for XLSX parsing
+openpyxl>=3.1.0
