@@ -334,3 +334,110 @@ async def flag_bill(bill_id: str, payload: BillFlagRequest):
     bill["contractor_name"] = con.get("contractor_name")
     bill["contractor_trade"] = con.get("trade_type")
     return bill
+
+
+# ── User & Role Management + Direct Quantity Overrides ───────────────────────
+
+
+class AssignRoleRequest(BaseModel):
+    user_id: str
+    role: str
+
+
+class UpdateStockRequest(BaseModel):
+    new_stock: float
+    reason: Optional[str] = "Admin direct adjustment via ConstructOS"
+
+
+@router.get("/users")
+async def list_users():
+    """Lists all user profiles with assigned roles."""
+    supabase = get_supabase()
+    try:
+        res = (
+            supabase.table("nirman_user_profiles")
+            .select("user_id, email, full_name, role, company, phone, created_at")
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return res.data or []
+    except Exception as exc:
+        log.warning("Failed to list users from nirman_user_profiles: %s", exc)
+        return []
+
+
+@router.post("/users/assign-role")
+async def assign_user_role(payload: AssignRoleRequest):
+    """Admin assigns or updates a user's role in the organization."""
+    supabase = get_supabase()
+    valid_roles = [
+        "Admin",
+        "Field Supervisor",
+        "Site Engineer",
+        "Store Keeper",
+        "Client",
+        "Contractor",
+        "Foreman",
+    ]
+    normalized_role = next(
+        (r for r in valid_roles if r.lower() == payload.role.strip().lower()),
+        payload.role.strip(),
+    )
+
+    try:
+        res = (
+            supabase.table("nirman_user_profiles")
+            .update({"role": normalized_role})
+            .eq("user_id", payload.user_id)
+            .execute()
+        )
+        if not res.data:
+            supabase.table("nirman_user_profiles").upsert(
+                {"user_id": payload.user_id, "role": normalized_role}
+            ).execute()
+        return {"status": "SUCCESS", "user_id": payload.user_id, "role": normalized_role}
+    except Exception as exc:
+        log.error("Failed to assign role: %s", exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+@router.post("/material/{material_id}/update-stock")
+async def update_material_stock(material_id: str, payload: UpdateStockRequest):
+    """Admin directly overrides material stock quantity from ConstructOS Desktop."""
+    supabase = get_supabase()
+    mat_res = (
+        supabase.table("nirman_materials")
+        .select("id, name, current_stock, unit_of_measurement")
+        .eq("id", material_id)
+        .limit(1)
+        .execute()
+    )
+    if not mat_res.data:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Material not found.")
+
+    old_stock = float(mat_res.data[0].get("current_stock") or 0.0)
+    delta = payload.new_stock - old_stock
+
+    supabase.table("nirman_materials").update(
+        {"current_stock": payload.new_stock}
+    ).eq("id", material_id).execute()
+
+    try:
+        supabase.table("nirman_stock_transactions").insert(
+            {
+                "material_id": material_id,
+                "transaction_type": "AUDIT_ADJUSTMENT",
+                "quantity": delta,
+                "reason_note": f"ConstructOS Admin Adjustment: {payload.reason or 'Quantity updated directly'}",
+            }
+        ).execute()
+    except Exception as exc:
+        log.warning("Stock audit transaction insertion skipped: %s", exc)
+
+    return {
+        "status": "SUCCESS",
+        "material_id": material_id,
+        "old_stock": old_stock,
+        "new_stock": payload.new_stock,
+        "delta": delta,
+    }

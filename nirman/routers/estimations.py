@@ -18,17 +18,63 @@ def _normalize(text: str) -> str:
     return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
+# Steel diameter keywords to detect in category/description
+_STEEL_DIAMETERS = ["8mm", "10mm", "12mm", "16mm", "20mm", "25mm", "32mm"]
+
+
+def _extract_steel_diameter(text: str) -> Optional[str]:
+    """Extracts the steel bar diameter from a category/description string."""
+    normalized = text.lower().replace(" ", "")
+    for d in _STEEL_DIAMETERS:
+        if d in normalized:
+            return d
+    return None
+
+
 def _match_material(category: str, description: str, materials: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """Matches an extracted takeoff item to a real nirman_materials row by
     category/name — never by inventing a rate. Returns None (no match) if
-    nothing in the database corresponds to what was extracted."""
+    nothing in the database corresponds to what was extracted.
+
+    Special handling for steel bar diameter variants: a category like
+    'Steel Reinforcement 12mm TMT' is matched to a database row whose
+    name or category contains '12mm' — allowing diameter-specific tracking
+    while still falling back to any TMT/steel match if no exact fit exists."""
     needle_category = _normalize(category)
     needle_desc = _normalize(description or "")
+    combined = needle_category + needle_desc
 
+    # ── Steel diameter-aware matching ──────────────────────────────────────
+    is_steel = any(kw in combined for kw in ["steel", "tmt", "rebar", "reinforce"])
+    if is_steel:
+        diameter = _extract_steel_diameter(category) or _extract_steel_diameter(description)
+        if diameter:
+            # 1st pass: find a material that exactly matches this diameter
+            d_norm = _normalize(diameter)
+            for m in materials:
+                m_full = _normalize((m.get("name") or "") + (m.get("category") or ""))
+                if d_norm in m_full and any(kw in m_full for kw in ["steel", "tmt", "rebar"]):
+                    return m
+        # 2nd pass: any steel/TMT material
+        for m in materials:
+            m_full = _normalize((m.get("name") or "") + (m.get("category") or ""))
+            if any(kw in m_full for kw in ["steel", "tmt", "rebar", "reinforce"]):
+                return m
+
+    # ── RMC-aware matching ─────────────────────────────────────────────────
+    is_rmc = any(kw in combined for kw in ["readymix", "rmc", "readymixconcrete"])
+    if is_rmc:
+        for m in materials:
+            m_full = _normalize((m.get("name") or "") + (m.get("category") or ""))
+            if any(kw in m_full for kw in ["readymix", "rmc"]):
+                return m
+
+    # ── Exact category match ───────────────────────────────────────────────
     for m in materials:
         if _normalize(m.get("category") or "") == needle_category:
             return m
 
+    # ── Partial name/category match ────────────────────────────────────────
     for m in materials:
         m_name = _normalize(m.get("name") or "")
         m_category = _normalize(m.get("category") or "")
@@ -40,6 +86,44 @@ def _match_material(category: str, description: str, materials: list[dict[str, A
             return m
 
     return None
+
+
+def _deduplicate_items(extracted: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merges duplicate extracted takeoff items that refer to the same material.
+
+    Deduplication key: normalized (category). For RMC in particular, if the
+    model emits both 'Ready Mix Concrete (RMC)' and 'Concrete / RCC' for the
+    same structure, keep only the RMC entry (it is more specific). Quantities
+    for genuinely identical category entries are summed."""
+    seen: dict[str, dict[str, Any]] = {}
+
+    # Classify items — RMC takes priority over generic concrete
+    rmc_present = any(
+        any(kw in _normalize(item.get("category", ""))
+            for kw in ["readymix", "rmc"])
+        for item in extracted
+    )
+
+    for item in extracted:
+        category = item.get("category", "")
+        cat_norm = _normalize(category)
+
+        # If RMC is present, skip generic concrete entries to avoid double-counting
+        if rmc_present and any(kw in cat_norm for kw in ["concret", "rcc"]) and not any(
+            kw in cat_norm for kw in ["readymix", "rmc"]
+        ):
+            continue
+
+        qty = float(item.get("quantity") or 0)
+        if cat_norm in seen:
+            # Merge: sum quantities if same unit, else keep first
+            existing = seen[cat_norm]
+            if _normalize(existing.get("unit", "")) == _normalize(item.get("unit", "")):
+                existing["quantity"] = existing["quantity"] + qty
+        else:
+            seen[cat_norm] = dict(item)
+
+    return list(seen.values())
 
 
 @router.post("/parse-plan")
@@ -63,6 +147,9 @@ async def parse_plan(file: UploadFile = File(...)):
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Plan parsing failed: {exc}",
         )
+
+    # Deduplicate before price enrichment (removes RMC/concrete double-counting)
+    extracted = _deduplicate_items(extracted)
 
     if not extracted:
         return {
